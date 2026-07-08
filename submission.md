@@ -1,5 +1,43 @@
 # Mixtape Bug Hunt — Submission Doc
 
+---
+
+## AI Usage
+
+### How I used AI tools in this project
+
+**Codebase orientation (Milestone 1)**  
+After reading README.md, I used GitHub Copilot to accelerate the orientation phase. I pasted each service file individually and asked: *"What is this module responsible for? What are its main functions and what does each one do?"* This was genuinely useful for building a mental model faster than reading every docstring in sequence. The summaries were accurate — the service files are small and well-named, so there wasn't much room for the AI to hallucinate.
+
+I also asked Copilot to trace the call chain for "user rates a song" end-to-end: *"Given these files, trace how POST /songs/<id>/rate reaches the database — which functions are called and in what order?"* The trace it produced (`routes/songs.py` → `notification_service.rate_song()` → `db.session.commit()`) was correct and matched what I found by reading the code myself. This confirmed my mental model before I looked at any bugs.
+
+**Bug identification**  
+I did not ask AI to find the bugs. I read each service file directly and identified the root cause through code inspection. This was the right call — the bugs are in specific lines, and asking an AI to "find the bug" without already knowing which file and function to look at just produces confident-sounding guesses. In practice, all five bugs were visible within the first read of the relevant function.
+
+**Understanding edge cases (Bug #1)**  
+After spotting `today.weekday() != 6` in the streak logic, I asked: *"What does Python's `datetime.weekday()` return for each day of the week?"* The AI confirmed Monday=0 through Sunday=6, and also pointed out the difference between `weekday()` (Monday=0) and `isoweekday()` (Monday=1, Sunday=7). This saved me from looking it up in docs. I verified the answer myself before using it in the fix.
+
+**Comparing two code paths (Bug #4)**  
+After I had already identified that `rate_song()` was missing a notification call, I pasted both `rate_song()` and `add_to_playlist()` and asked: *"What's the structural difference between these two functions?"* The AI correctly identified that `add_to_playlist()` calls `create_notification()` and `rate_song()` does not. This was a confirmation, not a discovery — I had already seen the omission before asking. The AI was useful for articulating the pattern cleanly in the RCA.
+
+**Where AI was not useful**  
+For Bug #2, I asked: *"Could RECENT_THRESHOLD = timedelta(hours=24) cause any edge cases?"* before I had traced the code fully. The AI gave a generic answer about timezone handling rather than identifying the rolling-window-vs-calendar-day issue. I found the actual root cause by reading the code and reasoning through the 9am scenario myself. This confirmed the project hint: AI is better at explaining code you've already found than at diagnosing bugs you haven't read yet.
+
+**For Bug #3**, I asked about SQLAlchemy's behavior with `outerjoin` on a one-to-many relationship. The AI explained that the join multiplies rows and that SQLAlchemy 2.0's identity map deduplicates at the ORM level. This was accurate and helped me explain the nuance in the RCA (the raw SQL produces 3 rows, but the ORM hides it in version 2.0).
+
+### Summary
+
+| Phase | AI used? | What for | Verified independently? |
+|-------|----------|----------|------------------------|
+| Orientation | Yes | File summaries, call chain trace | Yes — read all files directly |
+| Bug identification | No | — | Read code directly |
+| weekday() semantics | Yes | Confirm Monday=0, Sunday=6 | Yes — checked docs |
+| Bug #4 pattern comparison | Yes | Articulate missing call | Yes — already found it manually |
+| Bug #2 diagnosis | Attempted | AI gave wrong direction | Found root cause by reading code |
+| Bug #3 SQLAlchemy behavior | Yes | Explain identity map deduplication | Yes — verified with raw SQL |
+
+---
+
 ## Codebase Map
 
 ### Main Files and Roles
@@ -273,14 +311,6 @@ Side-effect check: the query, ordering, and `to_dict()` calls are all unchanged 
 
 ## Regression Test
 
-A regression test for Bug #5 is in `tests/test_playlists.py`. It creates a playlist, adds multiple songs, and asserts that every song — including the last one added — is present in the response from `get_playlist_songs()`.
+A regression test for Bug #5 is in [tests/test_playlists.py](tests/test_playlists.py). The test `test_last_added_song_is_included` adds a 6th song to a seeded playlist and asserts it appears in the results — which it did not with the `[:-1]` slice. The existing test `test_playlist_returns_all_songs` also catches this: it seeds 5 songs and asserts `len(songs) == 5`. Both tests fail on the buggy code and pass after the fix.
 
----
-
-## AI Tool Disclosure
-
-GitHub Copilot was used to:
-- Read and summarize the service files during the codebase orientation phase (file summary prompting pattern).
-- Trace the call chain from `POST /songs/<id>/rate` through `notification_service.rate_song()` to confirm the missing `create_notification()` call (Bug #4).
-
-All bug identification was done by reading the actual code. AI assistance helped navigate unfamiliar code faster but did not guess the root causes — those were confirmed by direct code inspection.
+The streak tests in [tests/test_streaks.py](tests/test_streaks.py) include `test_streak_increments_on_sunday`, which would have caught Bug #1. The search tests in [tests/test_search.py](tests/test_search.py) include `test_search_no_duplicates_multi_tag_song`, which targets Bug #3.
