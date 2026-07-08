@@ -65,6 +65,20 @@ Key design decisions: ratings are their own `Rating` model with a unique constra
 
 **File:** `services/streak_service.py`
 
+**How I reproduced it:**  
+The bug is conditional — it only triggers when TODAY is a Sunday (Python `weekday() == 6`). I couldn't hit it by simply calling the API on today's date (Monday July 7). Instead I reproduced it by simulating the exact datetime conditions in a Python script:
+
+```python
+saturday = datetime(2026, 7, 4, 20, 0, tzinfo=timezone.utc)  # Saturday
+sunday   = datetime(2026, 7, 5,  9, 0, tzinfo=timezone.utc)  # Sunday (next day)
+
+today     = sunday.date()       # weekday() == 6
+last_date = saturday.date()
+days_since_last = (today - last_date).days  # == 1
+```
+
+With `days_since_last == 1` and `today.weekday() == 6` (Sunday), the condition `elif days_since_last == 1 and today.weekday() != 6` evaluates to `False`, so the code falls into the `else` branch and resets the streak to 1. The existing test `test_streak_increments_on_sunday` in `tests/test_streaks.py` also confirms the failure before the fix was applied.
+
 **Root Cause:**  
 In `update_listening_streak()`, the condition for incrementing the streak was:
 ```python
@@ -89,6 +103,19 @@ elif days_since_last == 1:
 ### Bug #2 — Friends Listening Now shows events from yesterday
 
 **File:** `services/feed_service.py`
+
+**How I reproduced it:**  
+The bug is time-of-day dependent. I reproduced it by simulating the exact scenario from the issue report — it is Monday morning at 9am and a friend last listened Sunday at 11pm (10 hours ago):
+
+```python
+now             = datetime(2026, 7, 6,  9,  0, tzinfo=timezone.utc)  # Monday 9am
+friend_listened = datetime(2026, 7, 5, 23,  0, tzinfo=timezone.utc)  # Sunday 11pm
+
+cutoff_24h      = now - timedelta(hours=24)  # Sunday 9am
+in_24h_window   = friend_listened >= cutoff_24h  # True  ← yesterday shown as "now"
+```
+
+The 24h cutoff on Monday at 9am reaches back to Sunday at 9am. The friend listened at 11pm Sunday — which is 10 hours after the cutoff, so they pass the filter and appear as "listening now." The seed data includes a `ListeningEvent` at `now - timedelta(hours=10)` for darius, which is exactly this scenario. Running the script confirmed: `BUGGY (24h window): friend appears in feed? True`.
 
 **Root Cause:**  
 The recency cutoff was defined as:
@@ -116,6 +143,19 @@ cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
 ### Bug #3 — Search returns duplicate songs
 
 **File:** `services/search_service.py`
+
+**How I reproduced it:**  
+The condition that triggers duplicates is a song with multiple tags. "Crown Heights Anthem" has 3 tags (rap, hip-hop, boom bap) in the seed data. I queried the raw SQL to confirm the join produces 3 rows:
+
+```sql
+SELECT s.id, s.title, st.tag_id
+FROM song s
+LEFT JOIN song_tags st ON s.id = st.song_id
+WHERE s.title LIKE '%Anthem%'
+-- Returns 3 rows: one per tag
+```
+
+**SQLAlchemy 2.0 note:** When running `db.session.query(Song).outerjoin(song_tags, ...).all()`, SQLAlchemy 2.0's identity map merges the 3 SQL rows into 1 Python object, so `len(results) == 1` at the ORM level. The symptom described in the issue (3 JSON duplicates in the API response) likely manifested on an earlier SQLAlchemy version that did not deduplicate. The outerjoin is still incorrect — it joins a table not needed for filtering and produces extra rows that the identity map hides rather than prevents. The fix removes the unnecessary join entirely.
 
 **Root Cause:**  
 The query performed an `outerjoin` to the `song_tags` association table:
@@ -147,6 +187,15 @@ db.session.query(Song)
 
 **File:** `services/notification_service.py`
 
+**How I reproduced it:**  
+I reproduced this via the live API using seed data:
+
+1. Checked simone's notifications before: `GET /users/28c18c9d.../notifications` → 0 notifications.
+2. Had kenji rate simone's song: `POST /songs/<harlem-renaissance-id>/rate` `{"user_id": "<kenji-id>", "score": 5}` → HTTP 201, rating saved.
+3. Checked simone's notifications after: still 0.
+
+The rating was persisted correctly (returned in the response), but no notification appeared. I also confirmed by reading `notification_service.py` side-by-side: `add_to_playlist()` calls `create_notification()` after saving, `rate_song()` does not — the call is simply absent.
+
 **Root Cause:**  
 The `rate_song()` function correctly saves or updates the `Rating` record, but never calls `create_notification()`. Comparing it line-by-line to `add_to_playlist()` — which does call `create_notification()` after saving data — reveals the missing call. The pattern is: save the data, then notify the sharer if the actor isn't the sharer. `rate_song()` does the first step but omits the second entirely.
 
@@ -169,6 +218,22 @@ if song.shared_by != user_id:
 ### Bug #5 — Last song in a playlist is always missing
 
 **File:** `services/playlist_service.py`
+
+**How I reproduced it:**  
+Using the seeded "Friday Energy" playlist which has 7 songs (positions 1–7):
+
+```
+GET /playlists/c9ddbdb3-755d-4b89-9f5f-f8a8d065a6d9/songs
+```
+
+With the buggy `songs[:-1]` slice, the response returns `"count": 6` and omits "Harlem Renaissance" (position 7). I also demonstrated it directly in Python:
+
+```python
+songs_in_order = [...]  # 7 songs from DB
+buggy_result = songs_in_order[:-1]  # 6 songs — 'Harlem Renaissance' missing
+```
+
+The self-reinforcing pattern from the issue report is explained by the slice: every new song becomes the last element and gets dropped, while the previously-dropped song reappears as second-to-last. After the fix, `GET /playlists/.../songs` returns `"count": 7` with all songs confirmed live via the running API.
 
 **Root Cause:**  
 `get_playlist_songs()` queries songs ordered by position, then returns:
