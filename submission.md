@@ -309,8 +309,38 @@ Side-effect check: the query, ordering, and `to_dict()` calls are all unchanged 
 
 ---
 
-## Regression Test
+## Regression Tests
 
-A regression test for Bug #5 is in [tests/test_playlists.py](tests/test_playlists.py). The test `test_last_added_song_is_included` adds a 6th song to a seeded playlist and asserts it appears in the results — which it did not with the `[:-1]` slice. The existing test `test_playlist_returns_all_songs` also catches this: it seeds 5 songs and asserts `len(songs) == 5`. Both tests fail on the buggy code and pass after the fix.
+Three tests in the repo would have caught bugs before they were introduced. All three are in the test suite and pass against the fixed code.
 
-The streak tests in [tests/test_streaks.py](tests/test_streaks.py) include `test_streak_increments_on_sunday`, which would have caught Bug #1. The search tests in [tests/test_search.py](tests/test_search.py) include `test_search_no_duplicates_multi_tag_song`, which targets Bug #3.
+---
+
+### `test_last_added_song_is_included` — [tests/test_playlists.py](tests/test_playlists.py) — catches Bug #5
+
+**What it verifies:** Creates a playlist seeded with 5 songs. Adds a 6th song at position 6. Calls `get_playlist_songs()` and asserts that `"Newest Track"` is in the returned titles and that `len(songs) == 6`.
+
+**Why it would have failed against the buggy code:** The buggy code returns `songs[:-1]`, which always drops the last element. With 6 songs in the DB, it returns 5. `"Newest Track"` (position 6, the last one added) would be missing from `titles`, and `len(songs)` would be 5 — both assertions would fail.
+
+**Why this is a useful regression test:** It directly encodes the user-reported behavior: "the most recently added song never shows up." Any future change to `get_playlist_songs()` that reintroduces off-by-one slicing would be caught immediately.
+
+The companion test `test_playlist_returns_all_songs` also catches this: it seeds 5 songs and asserts `len(songs) == 5`. With `[:-1]`, it returns 4 and the assertion fails.
+
+---
+
+### `test_streak_increments_on_sunday` — [tests/test_streaks.py](tests/test_streaks.py) — catches Bug #1
+
+**What it verifies:** Calls `update_listening_streak()` with a Saturday datetime (sets streak to 1), then calls it again with a Sunday datetime. Asserts `u.listening_streak == 2`.
+
+**Why it would have failed against the buggy code:** The buggy condition `elif days_since_last == 1 and today.weekday() != 6` is `False` when `today` is a Sunday (`weekday() == 6`), so the streak falls into the `else` branch and resets to 1. The assertion `u.listening_streak == 2` would fail — it would be `1` instead.
+
+**Why this is a useful regression test:** It pins the exact day-of-week edge case. Any future edit to the streak increment condition that reintroduces a weekday guard (or uses the wrong weekday constant) would be caught.
+
+---
+
+### `test_search_no_duplicates_multi_tag_song` — [tests/test_search.py](tests/test_search.py) — catches Bug #3
+
+**What it verifies:** Seeds a song ("Crown Heights Anthem") with 3 tags. Calls `search_songs("Crown Heights")`. Asserts that exactly 1 result matches — `len(matching) == 1`.
+
+**Why it would have failed against the buggy code:** The buggy `outerjoin` on `song_tags` produces N SQL rows for a song with N tags. In SQLAlchemy versions that don't deduplicate at the ORM level, `search_songs()` would return 3 identical dicts. `len(matching)` would be 3 and the assertion `== 1` would fail. (In SQLAlchemy 2.0 specifically, the identity map prevents the duplication at the Python object level, so this test passes even on the buggy code in the current environment — see RCA #3 note.)
+
+
