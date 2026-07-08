@@ -84,3 +84,35 @@ def test_empty_playlist_returns_empty_list(app):
 
         songs = get_playlist_songs(playlist.id)
         assert songs == []
+
+
+def test_last_added_song_is_included(app, seed_playlist):
+    """
+    Regression test for Bug #5: the most recently added song must appear in results.
+
+    Before the fix, get_playlist_songs used songs[:-1], which always omitted
+    the last song (highest position). This test adds a 6th song and verifies
+    it is present, not silently dropped.
+    """
+    with app.app_context():
+        user = seed_playlist["user"]
+        playlist = seed_playlist["playlist"]
+
+        new_song = Song(title="Newest Track", artist="Various", shared_by=user.id)
+        db.session.add(new_song)
+        db.session.flush()
+
+        db.session.execute(
+            playlist_entries.insert().values(
+                playlist_id=playlist.id,
+                song_id=new_song.id,
+                position=6,
+                added_by=user.id,
+            )
+        )
+        db.session.commit()
+
+        songs = get_playlist_songs(playlist.id)
+        titles = [s["title"] for s in songs]
+        assert "Newest Track" in titles, "Last added song must appear in playlist results"
+        assert len(songs) == 6
